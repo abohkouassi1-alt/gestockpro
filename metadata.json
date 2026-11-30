@@ -1,0 +1,6 @@
+{
+  "name": "GESTOCK PRO",
+  "description": "Application professionnelle de gestion commerciale, de stock multi-sites, de ventes, de transferts, de personnel et de finances.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,289 @@
+{
+  "entities": {
+    "Location": {
+      "title": "Location",
+      "description": "Emplacement physique (Dépôt Principal, Boutique 1, Boutique 2)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string", "maxLength": 100 },
+        "type": { "type": "string", "enum": ["DEPOT", "BOUTIQUE"] },
+        "address": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 50 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "name", "type", "isActive"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Profil utilisateur et droits d'accès GESTOCK PRO",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "matricule": { "type": "string", "maxLength": 50 },
+        "displayName": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 50 },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin", "depot_manager", "boutique_lead_seller", "depot_seller"]
+        },
+        "assignedLocationId": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "matricule", "displayName", "email", "role", "assignedLocationId", "isActive"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Fiche article globale avec référence auto",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "reference": { "type": "string", "maxLength": 50 },
+        "name": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "maxLength": 100 },
+        "unit": { "type": "string", "maxLength": 50 },
+        "purchasePrice": { "type": "number" },
+        "sellingPrice": { "type": "number" },
+        "minStockAlert": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "reference", "name", "category", "unit", "purchasePrice", "sellingPrice", "minStockAlert", "isActive"]
+    },
+    "Stock": {
+      "title": "Stock",
+      "description": "Stock physique par emplacement pour un produit",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "locationId": { "type": "string" },
+        "productId": { "type": "string" },
+        "productReference": { "type": "string" },
+        "productName": { "type": "string" },
+        "currentStock": { "type": "number" },
+        "reservedStock": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "locationId", "productId", "currentStock"]
+    },
+    "Transfer": {
+      "title": "Transfer",
+      "description": "Bon de transfert inter-sites",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "transferNumber": { "type": "string" },
+        "sourceLocationId": { "type": "string" },
+        "destinationLocationId": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["EN_ATTENTE", "VALIDE", "REJETE", "ANNULE"]
+        },
+        "items": { "type": "array" },
+        "totalItemsCount": { "type": "number" },
+        "totalValue": { "type": "number" },
+        "createdBy": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "validatedBy": { "type": "string" },
+        "rejectionReason": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "transferNumber", "sourceLocationId", "destinationLocationId", "status", "items", "createdBy"]
+    },
+    "Sale": {
+      "title": "Sale",
+      "description": "Facture et enregistrement de vente en boutique ou dépôt",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "invoiceNumber": { "type": "string" },
+        "locationId": { "type": "string" },
+        "sellerId": { "type": "string" },
+        "sellerName": { "type": "string" },
+        "clientName": { "type": "string" },
+        "items": { "type": "array" },
+        "totalAmount": { "type": "number" },
+        "paymentMethod": { "type": "string" },
+        "paymentBreakdown": { "type": "array" },
+        "status": { "type": "string", "enum": ["COMPLETED", "CANCELLED"] },
+        "createdAt": { "type": "string" },
+        "createdAtMillis": { "type": "number" },
+        "isLocked": { "type": "boolean" }
+      },
+      "required": ["id", "invoiceNumber", "locationId", "sellerId", "items", "totalAmount", "paymentMethod", "status", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Journal d'audit de traçabilité des opérations sensibles (immuable)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "userMatricule": { "type": "string" },
+        "userRole": { "type": "string" },
+        "action": { "type": "string" },
+        "locationId": { "type": "string" },
+        "locationName": { "type": "string" },
+        "targetResource": { "type": "string" },
+        "previousValue": { "type": "object" },
+        "newValue": { "type": "object" },
+        "reason": { "type": "string" },
+        "details": { "type": "object" },
+        "timestamp": { "type": "string" },
+        "timestampMillis": { "type": "number" }
+      },
+      "required": ["id", "userId", "userRole", "action", "timestamp", "timestampMillis"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Notifications système (transferts, alertes stock faible/rupture, dépenses, rapports journaliers)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "type": {
+          "type": "string",
+          "enum": [
+            "TRANSFER_PENDING",
+            "TRANSFER_RECEIVED",
+            "TRANSFER_REJECTED",
+            "TRANSFER_RECONCILED",
+            "STOCK_LOW",
+            "STOCK_OUT",
+            "EXPENSE_CREATED",
+            "DAILY_REPORT_AVAILABLE"
+          ]
+        },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "targetLocationId": { "type": "string" },
+        "targetRole": { "type": "string" },
+        "targetPage": { "type": "string" },
+        "transferId": { "type": "string" },
+        "transferNumber": { "type": "string" },
+        "productId": { "type": "string" },
+        "productReference": { "type": "string" },
+        "referenceNumber": { "type": "string" },
+        "actorName": { "type": "string" },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "createdAtMillis": { "type": "number" }
+      },
+      "required": ["id", "type", "title", "message", "targetLocationId", "isRead", "createdAtMillis"]
+    },
+    "BoutiqueTarget": {
+      "title": "BoutiqueTarget",
+      "description": "Quantité cible de référence par article et par boutique pour le réapprovisionnement",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "locationId": { "type": "string", "enum": ["boutique_1", "boutique_2"] },
+        "productId": { "type": "string" },
+        "productReference": { "type": "string" },
+        "productName": { "type": "string" },
+        "targetQuantity": { "type": "number" },
+        "updatedAt": { "type": "string" },
+        "updatedAtMillis": { "type": "number" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["id", "locationId", "productId", "targetQuantity"]
+    },
+    "InventorySession": {
+      "title": "InventorySession",
+      "description": "Session d'inventaire physique validée et historisée par emplacement",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "locationId": { "type": "string" },
+        "locationName": { "type": "string" },
+        "sessionNumber": { "type": "string" },
+        "status": { "type": "string", "enum": ["EN_COURS", "VALIDE"] },
+        "conductedBy": { "type": "string" },
+        "conductedByName": { "type": "string" },
+        "items": { "type": "array" },
+        "totalVarianceItems": { "type": "number" },
+        "totalVarianceValue": { "type": "number" },
+        "date": { "type": "string" },
+        "createdAtMillis": { "type": "number" },
+        "validatedAt": { "type": "string" }
+      },
+      "required": ["id", "locationId", "sessionNumber", "status", "conductedBy", "items", "createdAtMillis"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Dépense opérationnelle enregistrée par site avec référence automatique DEP-YYYY-00001",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "reference": { "type": "string" },
+        "locationId": { "type": "string" },
+        "locationName": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": ["TRANSPORT", "FOURNITURES", "LOYER", "ENTRETIEN", "SALAIRES", "MARKETING", "DIVERS"]
+        },
+        "amount": { "type": "number" },
+        "description": { "type": "string" },
+        "receiptRef": { "type": "string" },
+        "paymentMethod": { "type": "string" },
+        "recordedBy": { "type": "string" },
+        "recordedByName": { "type": "string" },
+        "recordedByMatricule": { "type": "string" },
+        "date": { "type": "string" },
+        "time": { "type": "string" },
+        "createdAtMillis": { "type": "number" }
+      },
+      "required": ["id", "reference", "locationId", "category", "amount", "description", "recordedBy", "date", "createdAtMillis"]
+    }
+  },
+  "firestore": {
+    "/locations/{locationId}": {
+      "schema": { "$ref": "Location" },
+      "description": "Emplacements physiques de l'entreprise"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "User" },
+      "description": "Comptes et rôles du personnel"
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "Product" },
+      "description": "Catalogue central des articles"
+    },
+    "/stocks/{stockId}": {
+      "schema": { "$ref": "Stock" },
+      "description": "Stock par article et par site"
+    },
+    "/transfers/{transferId}": {
+      "schema": { "$ref": "Transfer" },
+      "description": "Bons de transfert inter-sites"
+    },
+    "/sales/{saleId}": {
+      "schema": { "$ref": "Sale" },
+      "description": "Ventes et facturations"
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "AuditLog" },
+      "description": "Historique d'audit des actions sensibles"
+    },
+    "/boutique_targets/{targetId}": {
+      "schema": { "$ref": "BoutiqueTarget" },
+      "description": "Quantités cibles de stock par boutique et par article"
+    },
+    "/inventories/{inventoryId}": {
+      "schema": { "$ref": "InventorySession" },
+      "description": "Historique immuable des inventaires physiques validés"
+    },
+    "/expenses/{expenseId}": {
+      "schema": { "$ref": "Expense" },
+      "description": "Dépenses opérationnelles par emplacement"
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "Notification" },
+      "description": "Alertes et notifications temps réel par emplacement et rôle"
+    }
+  }
+}

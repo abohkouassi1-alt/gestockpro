@@ -1,0 +1,645 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================
+    // 0. FILET DE SÉCURITÉ GLOBAL : TOUT REFUSER PAR DÉFAUT
+    // =========================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================
+    // 1. FONCTIONS UTILITAIRES D'AUTHENTIFICATION & RBAC
+    // =========================================================
+    function isSignedIn() {
+      return request.auth != null &&
+        (!('firebase' in request.auth.token) ||
+         request.auth.token.firebase.sign_in_provider != 'anonymous');
+    }
+
+    function hasUserDoc(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid));
+    }
+
+    function getUserDoc(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data;
+    }
+
+    function isActiveUser() {
+      return isSignedIn() && (
+        (hasUserDoc(request.auth.uid) && getUserDoc(request.auth.uid).isActive == true) ||
+        (!hasUserDoc(request.auth.uid) && exists(/databases/$(database)/documents/admins/$(request.auth.uid)))
+      );
+    }
+
+    // Priorité au profil Firestore users/{uid} (révocation immédiate), repli sur Custom Claims uniquement si absent
+    function userRole() {
+      return hasUserDoc(request.auth.uid)
+        ? getUserDoc(request.auth.uid).role
+        : (('role' in request.auth.token && request.auth.token.role is string) ? request.auth.token.role : '');
+    }
+
+    function userLocation() {
+      return hasUserDoc(request.auth.uid)
+        ? getUserDoc(request.auth.uid).assignedLocationId
+        : (('assignedLocationId' in request.auth.token && request.auth.token.assignedLocationId is string) ? request.auth.token.assignedLocationId : '');
+    }
+
+    function isAdmin() {
+      return isActiveUser() && (
+        userRole() == 'super_admin' ||
+        (!hasUserDoc(request.auth.uid) && exists(/databases/$(database)/documents/admins/$(request.auth.uid)))
+      );
+    }
+
+    function isManager() {
+      return isActiveUser() && (
+        isAdmin() ||
+        userRole() == 'depot_manager'
+      );
+    }
+
+    function isLeadSeller(locationId) {
+      return isActiveUser() &&
+        userRole() == 'boutique_lead_seller' &&
+        userLocation() == locationId;
+    }
+
+    function isDepotSeller() {
+      return isActiveUser() &&
+        userRole() == 'depot_seller' &&
+        userLocation() == 'depot_principal';
+    }
+
+    // =========================================================
+    // 2. VALIDATEURS MÉTIER & INTÉGRITÉ DES DONNÉES
+    // =========================================================
+    function isValidRole(role) {
+      return role in ['super_admin', 'depot_manager', 'boutique_lead_seller', 'depot_seller'];
+    }
+
+    function isValidLocation(locId) {
+      return locId in ['depot_principal', 'boutique_1', 'boutique_2'];
+    }
+
+    function isRoleConsistentWithLocation(role, locId) {
+      return isValidRole(role) && isValidLocation(locId) && (
+        (role == 'super_admin') ||
+        ((role == 'depot_manager' || role == 'depot_seller') && locId == 'depot_principal') ||
+        (role == 'boutique_lead_seller' && locId in ['boutique_1', 'boutique_2'])
+      );
+    }
+
+    function hasNoPlaintextPasswordFields(data) {
+      return !('password' in data) &&
+             !('tempPassword' in data) &&
+             !('temporaryPassword' in data) &&
+             !('plainPassword' in data);
+    }
+
+    function isBootstrapAvailable() {
+      return !exists(/databases/$(database)/documents/counters/users);
+    }
+
+    // =========================================================
+    // 3. SONDE DE CONNEXION LECTURE SEULE
+    // =========================================================
+    match /test/connection {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // =========================================================
+    // 4. EMPLACEMENTS (Dépôt Principal, Boutique 1, Boutique 2)
+    // =========================================================
+    match /locations/{locationId} {
+      allow read: if isActiveUser();
+      allow create: if isValidLocation(locationId) &&
+                       request.resource.data.id == locationId &&
+                       request.resource.data.type in ['DEPOT', 'BOUTIQUE'] &&
+                       request.resource.data.isActive is bool &&
+                       (isAdmin() || (isSignedIn() && isBootstrapAvailable()));
+      allow update: if isAdmin() &&
+                       request.resource.data.id == resource.data.id &&
+                       request.resource.data.type == resource.data.type;
+      allow delete: if false;
+    }
+
+    // =========================================================
+    // 5. MIROIR ADMINS & COMPTEURS ATOMIQUES
+    // =========================================================
+    match /admins/{adminId} {
+      allow read: if isActiveUser() && (isAdmin() || request.auth.uid == adminId);
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        request.auth.uid == adminId &&
+        request.resource.data.role == 'super_admin' &&
+        isBootstrapAvailable()
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    match /counters/{counterId} {
+      allow read: if isActiveUser();
+      allow create: if counterId in ['users', 'products', 'sales', 'reports', 'transfers', 'inventories', 'expenses'] && (
+        isAdmin() ||
+        (counterId in ['products', 'transfers', 'inventories'] && isManager()) ||
+        (counterId in ['sales', 'reports', 'inventories', 'expenses'] && isActiveUser()) ||
+        (isSignedIn() && counterId == 'users' && isBootstrapAvailable())
+      );
+      allow update: if (
+        isAdmin() ||
+        (counterId in ['products', 'transfers', 'inventories'] && isManager()) ||
+        (counterId in ['sales', 'reports', 'inventories', 'expenses'] && isActiveUser())
+      ) && request.resource.data.lastSequence is number &&
+           request.resource.data.lastSequence >= resource.data.lastSequence;
+      allow delete: if false;
+    }
+
+    // =========================================================
+    // 6. PARAMÈTRES SYSTÈME & FORMULES D'ALERTES
+    // =========================================================
+    match /settings/{settingId} {
+      allow read: if isActiveUser();
+      allow create, update: if isManager() && (
+        settingId != 'stock_alerts' || (
+          request.resource.data.formulaMode in ['SUBTRACT', 'PERCENTAGE', 'MANUAL'] &&
+          request.resource.data.subtractOffset is number &&
+          request.resource.data.subtractOffset >= 0 &&
+          request.resource.data.percentageOfMax is number &&
+          request.resource.data.percentageOfMax >= 0 &&
+          request.resource.data.percentageOfMax <= 100 &&
+          request.resource.data.lowStockBuffer is number &&
+          request.resource.data.lowStockBuffer >= 0
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================
+    // 7. UTILISATEURS / PERSONNEL (Aucun self-signup, aucun MDP en clair)
+    // =========================================================
+    match /users/{userId} {
+      allow get: if (isSignedIn() && request.auth.uid == userId) || (
+        isActiveUser() && (
+          isAdmin() ||
+          isManager() ||
+          resource.data.assignedLocationId == userLocation()
+        )
+      );
+      allow list: if isActiveUser() && (
+        isAdmin() ||
+        isManager() ||
+        resource.data.assignedLocationId == userLocation()
+      );
+
+      allow create: if hasNoPlaintextPasswordFields(request.resource.data) &&
+                       request.resource.data.id == userId &&
+                       request.resource.data.matricule is string &&
+                       request.resource.data.matricule.matches('^VND-\\d{5}$') &&
+                       request.resource.data.email is string &&
+                       request.resource.data.isActive is bool &&
+                       isRoleConsistentWithLocation(
+                         request.resource.data.role,
+                         request.resource.data.assignedLocationId
+                       ) && (
+        isAdmin() ||
+        (
+          isSignedIn() &&
+          request.auth.uid == userId &&
+          request.resource.data.role == 'super_admin' &&
+          request.resource.data.isActive == true &&
+          isBootstrapAvailable()
+        )
+      );
+
+      // Seul le Super Admin modifie un compte ; id, matricule, email et createdAt restent immuables ; auto-verrouillage interdit
+      allow update: if hasNoPlaintextPasswordFields(request.resource.data) &&
+                       isAdmin() &&
+                       (userId != request.auth.uid || (request.resource.data.role == 'super_admin' && request.resource.data.isActive == true)) &&
+                       request.resource.data.id == resource.data.id &&
+                       request.resource.data.matricule == resource.data.matricule &&
+                       request.resource.data.email == resource.data.email &&
+                       request.resource.data.createdAt == resource.data.createdAt &&
+                       request.resource.data.isActive is bool &&
+                       isRoleConsistentWithLocation(
+                         request.resource.data.role,
+                         request.resource.data.assignedLocationId
+                       );
+
+      allow delete: if isAdmin() && userId != request.auth.uid;
+    }
+
+    // =========================================================
+    // 8. CATALOGUE DES ARTICLES (Réf serveur ART-000001)
+    // =========================================================
+    match /products/{productId} {
+      allow read: if isActiveUser();
+
+      allow create: if isManager() &&
+                       request.resource.data.id == productId &&
+                       request.resource.data.reference is string &&
+                       request.resource.data.reference.matches('^ART-\\d{6}$') &&
+                       request.resource.data.name is string &&
+                       request.resource.data.name.size() >= 2 &&
+                       request.resource.data.category is string &&
+                       request.resource.data.category.size() >= 2 &&
+                       request.resource.data.purchasePrice is number &&
+                       request.resource.data.purchasePrice >= 0 &&
+                       request.resource.data.sellingPrice is number &&
+                       request.resource.data.sellingPrice >= 0 &&
+                       request.resource.data.minStockAlert is number &&
+                       request.resource.data.minStockAlert >= 0 &&
+                       request.resource.data.maxStock is number &&
+                       request.resource.data.maxStock >= request.resource.data.minStockAlert &&
+                       request.resource.data.isActive is bool;
+
+      allow update: if isManager() &&
+                       request.resource.data.id == resource.data.id &&
+                       request.resource.data.reference == resource.data.reference &&
+                       request.resource.data.createdAt == resource.data.createdAt &&
+                       request.resource.data.name is string &&
+                       request.resource.data.name.size() >= 2 &&
+                       request.resource.data.category is string &&
+                       request.resource.data.category.size() >= 2 &&
+                       request.resource.data.purchasePrice is number &&
+                       request.resource.data.purchasePrice >= 0 &&
+                       request.resource.data.sellingPrice is number &&
+                       request.resource.data.sellingPrice >= 0 &&
+                       request.resource.data.minStockAlert is number &&
+                       request.resource.data.minStockAlert >= 0 &&
+                       request.resource.data.maxStock is number &&
+                       request.resource.data.maxStock >= request.resource.data.minStockAlert &&
+                       request.resource.data.isActive is bool;
+
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================
+    // 9. STOCKS INDÉPENDANTS PAR EMPLACEMENT
+    // =========================================================
+    match /stocks/{stockId} {
+      allow read: if isManager() || (isActiveUser() && resource.data.locationId == userLocation());
+
+      allow create: if isValidLocation(request.resource.data.locationId) &&
+                       stockId == request.resource.data.locationId + '_' + request.resource.data.productId &&
+                       request.resource.data.currentStock is number &&
+                       request.resource.data.currentStock >= 0 &&
+                       request.resource.data.reservedStock is number &&
+                       request.resource.data.reservedStock >= 0 &&
+                       request.resource.data.availableStock == request.resource.data.currentStock - request.resource.data.reservedStock &&
+                       request.resource.data.availableStock >= 0 &&
+                       (isManager() || isLeadSeller(request.resource.data.locationId));
+
+      allow update: if request.resource.data.id == resource.data.id &&
+                       request.resource.data.locationId == resource.data.locationId &&
+                       request.resource.data.productId == resource.data.productId &&
+                       request.resource.data.productReference == resource.data.productReference &&
+                       request.resource.data.currentStock is number &&
+                       request.resource.data.currentStock >= 0 &&
+                       request.resource.data.reservedStock is number &&
+                       request.resource.data.reservedStock >= 0 &&
+                       request.resource.data.availableStock == request.resource.data.currentStock - request.resource.data.reservedStock &&
+                       request.resource.data.availableStock >= 0 && (
+        isManager() ||
+        isLeadSeller(resource.data.locationId) ||
+        // Le vendeur du dépôt ne peut décrémenter le stock que lors d'une vente (jamais augmenter ni réserver)
+        (
+          isDepotSeller() &&
+          resource.data.locationId == 'depot_principal' &&
+          request.resource.data.currentStock < resource.data.currentStock &&
+          request.resource.data.reservedStock == resource.data.reservedStock
+        ) ||
+        // Le vendeur principal d'une boutique peut libérer une réservation existante du dépôt lors de la validation/rejet d'un transfert
+        (
+          resource.data.locationId == 'depot_principal' &&
+          isLeadSeller(userLocation()) &&
+          request.resource.data.reservedStock < resource.data.reservedStock &&
+          request.resource.data.currentStock <= resource.data.currentStock &&
+          request.resource.data.availableStock >= resource.data.availableStock &&
+          (resource.data.currentStock - request.resource.data.currentStock) <= (resource.data.reservedStock - request.resource.data.reservedStock)
+        )
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================
+    // 10. TRANSFERTS INTER-SITES (Séparation stricte Manager / Vendeur Principal)
+    // =========================================================
+    match /transfers/{transferId} {
+      allow read: if isManager() || isLeadSeller(resource.data.destinationLocationId);
+
+      // Seul le Manager ou Super Admin crée un transfert depuis le Dépôt vers Boutique 1 ou 2
+      allow create: if isManager() &&
+                       request.resource.data.id == transferId &&
+                       request.resource.data.sourceLocationId == 'depot_principal' &&
+                       request.resource.data.destinationLocationId in ['boutique_1', 'boutique_2'] &&
+                       request.resource.data.status == 'EN_ATTENTE' &&
+                       request.resource.data.createdBy == request.auth.uid &&
+                       request.resource.data.items is list &&
+                       request.resource.data.items.size() > 0 &&
+                       request.resource.data.totalItemsCount is number &&
+                       request.resource.data.totalItemsCount > 0;
+
+      // Le Manager du dépôt ne peut JAMAIS valider ou rejeter une réception (mais peut clôturer le rapprochement physique après réception/rejet)
+      allow update: if (
+        isAdmin() &&
+        resource.data.status == 'EN_ATTENTE' &&
+        request.resource.data.status in ['EFFECTUE', 'VALIDE', 'REJETE', 'ANNULE']
+      ) || (
+        isManager() &&
+        resource.data.status in ['EFFECTUE', 'VALIDE', 'REJETE'] &&
+        resource.data.reconciliationStatus == 'A_RAPPROCHER' &&
+        request.resource.data.status == resource.data.status &&
+        request.resource.data.reconciliationStatus == 'RAPPROCHE'
+      ) || (
+        isLeadSeller(resource.data.destinationLocationId) &&
+        resource.data.status == 'EN_ATTENTE' &&
+        resource.data.createdBy != request.auth.uid &&
+        request.resource.data.transferNumber == resource.data.transferNumber &&
+        request.resource.data.createdAtMillis == resource.data.createdAtMillis &&
+        request.resource.data.sourceLocationId == resource.data.sourceLocationId &&
+        request.resource.data.destinationLocationId == resource.data.destinationLocationId &&
+        request.resource.data.createdBy == resource.data.createdBy &&
+        request.resource.data.validatedBy == request.auth.uid &&
+        request.resource.data.items is list &&
+        request.resource.data.items.size() == resource.data.items.size() &&
+        request.resource.data.totalItemsCount == resource.data.totalItemsCount &&
+        (
+          request.resource.data.status in ['EFFECTUE', 'VALIDE'] ||
+          (
+            request.resource.data.status == 'REJETE' &&
+            request.resource.data.rejectionReason is string &&
+            request.resource.data.rejectionReason.size() >= 3
+          )
+        )
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================
+    // 10b. NOTIFICATIONS SYSTÈME (Transferts, Stocks, Dépenses, Rapports)
+    // =========================================================
+    match /notifications/{notifId} {
+      allow read: if isManager() || (isActiveUser() && resource.data.targetLocationId == userLocation());
+      allow create: if isActiveUser() &&
+                       request.resource.data.id == notifId &&
+                       request.resource.data.type in [
+                         'TRANSFER_PENDING',
+                         'TRANSFER_RECEIVED',
+                         'TRANSFER_REJECTED',
+                         'TRANSFER_RECONCILED',
+                         'STOCK_LOW',
+                         'STOCK_OUT',
+                         'EXPENSE_CREATED',
+                         'DAILY_REPORT_AVAILABLE'
+                       ] &&
+                       request.resource.data.title is string &&
+                       request.resource.data.message is string &&
+                       isValidLocation(request.resource.data.targetLocationId) &&
+                       request.resource.data.isRead is bool &&
+                       request.resource.data.createdAtMillis is number && (
+        isManager() ||
+        isLeadSeller(userLocation()) ||
+        isDepotSeller()
+      );
+      allow update: if isActiveUser() && (
+        isManager() ||
+        resource.data.targetLocationId == userLocation()
+      ) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']) &&
+        request.resource.data.isRead is bool;
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================
+    // 11. VENTES & RAPPORTS (Verrouillage 30 min, annulation Admin/Manager)
+    // =========================================================
+    match /sales/{saleId} {
+      allow read: if isManager() || (isActiveUser() && resource.data.locationId == userLocation());
+
+      allow create: if isActiveUser() &&
+                       request.resource.data.id == saleId &&
+                       isValidLocation(request.resource.data.locationId) &&
+                       (isAdmin() || request.resource.data.locationId == userLocation()) &&
+                       request.resource.data.sellerId == request.auth.uid &&
+                       request.resource.data.status == 'COMPLETED' &&
+                       request.resource.data.isLocked == false &&
+                       request.resource.data.items is list &&
+                       request.resource.data.items.size() > 0 &&
+                       request.resource.data.totalAmount is number &&
+                       request.resource.data.totalAmount >= 0 &&
+                       request.resource.data.createdAtMillis is number &&
+                       request.resource.data.createdAtMillis >= request.time.toMillis() - 300000 &&
+                       request.resource.data.createdAtMillis <= request.time.toMillis() + 60000;
+
+      allow update: if request.resource.data.id == resource.data.id &&
+                       request.resource.data.locationId == resource.data.locationId &&
+                       request.resource.data.sellerId == resource.data.sellerId &&
+                       request.resource.data.createdAtMillis == resource.data.createdAtMillis && (
+        isAdmin() ||
+        // Annulation réservée au Manager / Super Admin avec motif obligatoire
+        (
+          isManager() &&
+          resource.data.status == 'COMPLETED' &&
+          request.resource.data.status == 'CANCELLED' &&
+          request.resource.data.isLocked == true &&
+          request.resource.data.cancellationReason is string &&
+          request.resource.data.cancellationReason.size() >= 3
+        ) ||
+        // Modification autorisée uniquement dans la fenêtre stricte de 30 minutes (1800000 ms) sans altération financière
+        (
+          isActiveUser() &&
+          resource.data.status == 'COMPLETED' &&
+          resource.data.isLocked == false &&
+          request.resource.data.status == 'COMPLETED' &&
+          request.resource.data.invoiceNumber == resource.data.invoiceNumber &&
+          request.resource.data.items == resource.data.items &&
+          request.resource.data.subTotal == resource.data.subTotal &&
+          request.resource.data.discount == resource.data.discount &&
+          request.resource.data.totalAmount == resource.data.totalAmount &&
+          (!('paymentBreakdown' in resource.data) || request.resource.data.paymentBreakdown == resource.data.paymentBreakdown) &&
+          (isManager() || (resource.data.locationId == userLocation() && resource.data.sellerId == request.auth.uid)) &&
+          request.time.toMillis() <= resource.data.createdAtMillis + 1800000
+        )
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================
+    // 12. DÉPENSES (Dépôt + Boutiques 1 & 2, référence auto DEP-YYYY-00001)
+    // =========================================================
+    match /expenses/{expenseId} {
+      allow read: if isManager() ||
+                     isLeadSeller(resource.data.locationId) ||
+                     (isDepotSeller() && resource.data.locationId == 'depot_principal');
+
+      allow create: if isValidLocation(request.resource.data.locationId) &&
+                       (
+                         isManager() ||
+                         isLeadSeller(request.resource.data.locationId) ||
+                         (isDepotSeller() && request.resource.data.locationId == 'depot_principal')
+                       ) &&
+                       request.resource.data.id == expenseId &&
+                       request.resource.data.reference is string &&
+                       request.resource.data.reference.matches('^DEP-\\d{4}-\\d{5}$') &&
+                       request.resource.data.recordedBy == request.auth.uid &&
+                       request.resource.data.amount is number &&
+                       request.resource.data.amount > 0 &&
+                       request.resource.data.description is string &&
+                       request.resource.data.description.size() >= 3;
+
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // =========================================================
+    // 13. MOUVEMENTS DE STOCK (Strictement immuables & justifiés)
+    // =========================================================
+    match /stock_movements/{movementId} {
+      allow read: if isManager() || (isActiveUser() && resource.data.locationId == userLocation());
+
+      allow create: if isValidLocation(request.resource.data.locationId) &&
+                       request.resource.data.movementType in [
+                         'APPROVISIONNEMENT',
+                         'TRANSFERT_SORTIE',
+                         'TRANSFERT_ENTREE',
+                         'VENTE',
+                         'RETOUR_CLIENT',
+                         'AJUSTEMENT'
+                       ] &&
+                       request.resource.data.previousStock is number &&
+                       request.resource.data.previousStock >= 0 &&
+                       request.resource.data.newStock is number &&
+                       request.resource.data.newStock >= 0 &&
+                       request.resource.data.reason is string &&
+                       request.resource.data.reason.size() >= 3 &&
+                       request.resource.data.operatorId == request.auth.uid && (
+        isManager() ||
+        (isLeadSeller(request.resource.data.locationId)) ||
+        (
+          isLeadSeller(userLocation()) &&
+          request.resource.data.locationId == 'depot_principal' &&
+          request.resource.data.movementType == 'TRANSFERT_SORTIE' &&
+          request.resource.data.quantity < 0
+        ) ||
+        (
+          isDepotSeller() &&
+          request.resource.data.locationId == 'depot_principal' &&
+          request.resource.data.movementType == 'VENTE' &&
+          request.resource.data.quantity < 0
+        )
+      );
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================
+    // 14. JOURNAL D'AUDIT (Strictement immuable — non modifiable par vendeurs et managers)
+    // =========================================================
+    match /audit_logs/{logId} {
+      allow read: if isManager();
+
+      allow create: if isActiveUser() &&
+                       request.resource.data.id == logId &&
+                       request.resource.data.userId == request.auth.uid &&
+                       request.resource.data.userRole is string &&
+                       request.resource.data.action is string &&
+                       request.resource.data.action.size() >= 3 &&
+                       request.resource.data.targetResource is string &&
+                       request.resource.data.timestampMillis is number;
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================
+    // 15. RAPPORTS JOURNALIERS (Règle 30 min serveur + Suppression logique uniquement)
+    // =========================================================
+    match /daily_reports/{reportId} {
+      allow read: if isManager() || (isActiveUser() && resource.data.locationId == userLocation());
+
+      allow create: if isActiveUser() &&
+                       request.resource.data.id == reportId &&
+                       isValidLocation(request.resource.data.locationId) &&
+                       (isManager() || request.resource.data.locationId == userLocation()) &&
+                       request.resource.data.sellerId == request.auth.uid &&
+                       request.resource.data.status == 'ACTIF' &&
+                       request.resource.data.isDeleted == false &&
+                       request.resource.data.createdAtMillis is number &&
+                       request.resource.data.createdAtMillis >= request.time.toMillis() - 300000 &&
+                       request.resource.data.createdAtMillis <= request.time.toMillis() + 60000 &&
+                       request.resource.data.editableUntilMillis == request.resource.data.createdAtMillis + 1800000;
+
+      allow update: if request.resource.data.id == resource.data.id &&
+                       request.resource.data.reference == resource.data.reference &&
+                       request.resource.data.locationId == resource.data.locationId &&
+                       request.resource.data.sellerId == resource.data.sellerId &&
+                       request.resource.data.createdAtMillis == resource.data.createdAtMillis &&
+                       request.resource.data.editableUntilMillis == resource.data.editableUntilMillis && (
+        // Suppression logique réservée exclusivement au Manager et au Super Administrateur
+        (
+          isManager() &&
+          resource.data.isDeleted == false &&
+          request.resource.data.isDeleted == true &&
+          request.resource.data.status == 'SUPPRIME' &&
+          request.resource.data.isLocked == true &&
+          request.resource.data.deletionReason is string &&
+          request.resource.data.deletionReason.size() >= 3
+        ) ||
+        // Modification autorisée strictement pendant les 30 premières minutes (1800000 ms) côté serveur
+        (
+          isActiveUser() &&
+          resource.data.isDeleted == false &&
+          resource.data.status == 'ACTIF' &&
+          request.resource.data.isDeleted == false &&
+          request.resource.data.status == 'ACTIF' &&
+          (isManager() || (resource.data.locationId == userLocation() && resource.data.sellerId == request.auth.uid)) &&
+          request.time.toMillis() <= resource.data.createdAtMillis + 1800000
+        )
+      );
+
+      // Aucune suppression physique autorisée (conservation obligatoire de l'historique)
+      allow delete: if false;
+    }
+
+    // =========================================================
+    // 16. QUANTITÉS CIBLES DE RÉAPPROVISIONNEMENT PAR BOUTIQUE
+    // =========================================================
+    match /boutique_targets/{targetId} {
+      allow read: if isManager() || (isActiveUser() && resource.data.locationId == userLocation());
+
+      allow create, update: if isManager() &&
+                               request.resource.data.id == targetId &&
+                               request.resource.data.locationId in ['boutique_1', 'boutique_2'] &&
+                               targetId == request.resource.data.locationId + '_' + request.resource.data.productId &&
+                               request.resource.data.targetQuantity is number &&
+                               request.resource.data.targetQuantity >= 0;
+
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================
+    // 17. INVENTAIRES PHYSIQUES VALIDÉS & HISTORISÉS (Immuables)
+    // =========================================================
+    match /inventories/{inventoryId} {
+      allow read: if isManager() || (isActiveUser() && resource.data.locationId == userLocation());
+
+      allow create: if isValidLocation(request.resource.data.locationId) &&
+                       (isManager() || isLeadSeller(request.resource.data.locationId)) &&
+                       request.resource.data.id == inventoryId &&
+                       request.resource.data.sessionNumber is string &&
+                       request.resource.data.sessionNumber.matches('^INV-\\d{4}-\\d{5}$') &&
+                       request.resource.data.status == 'VALIDE' &&
+                       request.resource.data.conductedBy == request.auth.uid &&
+                       request.resource.data.items is list &&
+                       request.resource.data.items.size() > 0 &&
+                       request.resource.data.createdAtMillis is number;
+
+      allow update, delete: if false;
+    }
+  }
+}
