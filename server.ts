@@ -965,19 +965,27 @@ async function startServer() {
       }
 
       // REST fallback using caller's verified Firebase token
-      const existingAdmins = await firestoreRestQuery('users', 'role', 'EQUAL', 'super_admin', caller.idToken).catch(() => []);
-      if (existingAdmins.length > 0 && existingAdmins[0].id !== caller.uid) {
-        res.status(403).json({ error: 'Un Super Administrateur existe déjà. Auto-inscription interdite.' });
-        return;
-      }
-
       const existingDoc = await firestoreRestGet(`users/${caller.uid}`, caller.idToken).catch(() => null);
       if (existingDoc) {
         res.json({ user: existingDoc });
         return;
       }
 
-      const matricule = await getNextMatriculeRest(caller.idToken);
+      const existingAdmins = await firestoreRestQuery('users', 'role', 'EQUAL', 'super_admin', caller.idToken).catch(() => []);
+      if (existingAdmins.length > 0 && existingAdmins[0].id !== caller.uid) {
+        res.status(403).json({ error: 'Un Super Administrateur existe déjà. Auto-inscription interdite.' });
+        return;
+      }
+
+      // Compute next matricule WITHOUT writing counters/users yet (writing counters/users first
+      // would turn firestore.rules isBootstrapAvailable() to false before users/{uid} is created).
+      const counter = await firestoreRestGet('counters/users', caller.idToken).catch(() => null);
+      let nextSeq = counter?.lastSequence ? Number(counter.lastSequence) + 1 : 0;
+      if (nextSeq === 0) {
+        const existingCount = await firestoreRestCountCollection('users', caller.idToken).catch(() => 0);
+        nextSeq = Math.max(1, existingCount + 1);
+      }
+      const matricule = `VND-${String(nextSeq).padStart(5, '0')}`;
       const now = new Date().toISOString();
       const fName = (firstName || 'Super').trim();
       const lName = (lastName || 'ADMIN').trim().toUpperCase();
@@ -997,8 +1005,22 @@ async function startServer() {
         updatedAt: now,
         createdBy: 'SYSTEM_BOOTSTRAP',
       };
+
+      // 1. Create admins/{uid} first while isBootstrapAvailable() is true -> activates isAdmin()
+      await firestoreRestSet(
+        `admins/${caller.uid}`,
+        { role: 'super_admin', email: adminProfile.email, createdAt: now },
+        caller.idToken
+      );
+      // 2. Create users/{uid} (allowed via both isAdmin() and isBootstrapAvailable())
       await firestoreRestSet(`users/${caller.uid}`, adminProfile, caller.idToken);
-      await firestoreRestSet(`admins/${caller.uid}`, { role: 'super_admin', email: adminProfile.email, createdAt: now }, caller.idToken);
+      // 3. Finally persist counters/users (allowed via isAdmin())
+      await firestoreRestSet(
+        'counters/users',
+        { lastSequence: nextSeq, updatedAt: now },
+        caller.idToken
+      ).catch(() => {});
+
       await writeServerAuditLog(
         'SUPER_ADMIN_BOOTSTRAPPED',
         `users/${caller.uid}`,

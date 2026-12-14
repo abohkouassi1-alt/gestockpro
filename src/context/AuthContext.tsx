@@ -8,7 +8,7 @@ import {
   signOut,
   User as FirebaseUser,
 } from 'firebase/auth';
-import { doc, getDoc, collection, getDocs, query, where, onSnapshot } from 'firebase/firestore';
+import { doc, getDoc, setDoc, collection, getDocs, query, where, onSnapshot } from 'firebase/firestore';
 import { auth, db, testConnection } from '../firebase/config';
 import { UserModel, LocationModel } from '../types';
 import { initializeGestockPro } from '../services/firebaseService';
@@ -43,6 +43,118 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+async function bootstrapAdminViaServerOrFirestore(
+  user: FirebaseUser,
+  info?: { firstName?: string; lastName?: string; phone?: string }
+): Promise<{ user?: UserModel; error?: string; forbidden?: boolean }> {
+  const fName = (info?.firstName || user.displayName?.split(' ')[0] || 'Super').trim();
+  const lName = (info?.lastName || user.displayName?.split(' ').slice(1).join(' ') || 'ADMINISTRATEUR')
+    .trim()
+    .toUpperCase();
+  const cleanPhone = (info?.phone || '+225 07 00 00 00 00').trim() || '+225 07 00 00 00 00';
+
+  let serverRespondedJson = false;
+  try {
+    const idToken = await user.getIdToken();
+    const res = await fetch('/api/auth/bootstrap-admin', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        firstName: fName,
+        lastName: lName,
+        phone: cleanPhone,
+      }),
+    });
+
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      serverRespondedJson = true;
+      const payload = await res.json().catch(() => ({}));
+      if (res.ok && payload?.user) {
+        return { user: payload.user as UserModel };
+      }
+      if (res.status === 403) {
+        return {
+          forbidden: true,
+          error: payload?.error || 'Un Super Administrateur existe déjà. Auto-inscription interdite.',
+        };
+      }
+      // If REST fallback on server returned 500 due to permissions/bootstrap lock, let Firestore check below confirm
+      if (res.status >= 400 && res.status < 500) {
+        return {
+          error: payload?.error || "Impossible d'initialiser le Super Administrateur.",
+        };
+      }
+    }
+  } catch {
+    // Backend API unreachable (e.g. static hosting deployment without server.ts) -> try direct Firestore bootstrap
+  }
+
+  // Direct Firestore bootstrap fallback (strictly guarded server-side by firestore.rules isBootstrapAvailable() / admins/{uid})
+  try {
+    const existingSnap = await getDoc(doc(db, 'users', user.uid)).catch(() => null);
+    if (existingSnap && existingSnap.exists()) {
+      return { user: existingSnap.data() as UserModel };
+    }
+
+    const now = new Date().toISOString();
+    const email = (user.email || '').toLowerCase();
+    const matricule = 'VND-00001';
+
+    // 1. Write admins/{uid} first while isBootstrapAvailable() is true -> enables isAdmin()
+    await setDoc(doc(db, 'admins', user.uid), {
+      role: 'super_admin',
+      email,
+      createdAt: now,
+    });
+
+    // 2. Write users/{uid}
+    const adminProfile: UserModel = {
+      id: user.uid,
+      matricule,
+      firstName: fName,
+      lastName: lName,
+      displayName: `${fName} ${lName}`,
+      email,
+      phone: cleanPhone,
+      role: 'super_admin',
+      assignedLocationId: 'depot_principal',
+      isActive: true,
+      mustChangePassword: false,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: 'SYSTEM_BOOTSTRAP',
+    };
+    await setDoc(doc(db, 'users', user.uid), adminProfile);
+
+    // 3. Persist counters/users last so isBootstrapAvailable() closes permanently afterwards
+    await setDoc(
+      doc(db, 'counters', 'users'),
+      { lastSequence: 1, updatedAt: now },
+      { merge: true }
+    ).catch(() => {});
+
+    return { user: adminProfile };
+  } catch (fsErr: any) {
+    const isPermDenied =
+      fsErr?.code === 'permission-denied' || String(fsErr?.message || '').includes('permission');
+    if (isPermDenied) {
+      return {
+        forbidden: true,
+        error: serverRespondedJson
+          ? "Accès refusé : aucun profil collaborateur actif trouvé dans Firestore pour ce compte (un Super Administrateur ou compteur utilisateurs existe déjà)."
+          : "Aucun profil collaborateur trouvé dans Firestore pour cet identifiant. Si le Super Administrateur existe déjà, demandez-lui de créer votre compte dans Personnel.",
+      };
+    }
+    return {
+      error: fsErr?.message || "Impossible de vérifier ou d'initialiser le profil Super Administrateur.",
+    };
+  }
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [currentUser, setCurrentUser] = useState<UserModel | null>(null);
@@ -55,6 +167,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [authError, setAuthError] = useState<string>('');
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const bootstrapInProgressRef = useRef<boolean>(false);
+  const resolvingUidRef = useRef<string | null>(null);
 
   const clearAuthError = useCallback(() => setAuthError(''), []);
 
@@ -65,28 +178,32 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .catch(() => setDbConnected(false));
   }, []);
 
-  const refreshUsers = useCallback(async (roleOverride?: UserModel['role'], locationOverride?: string) => {
-    if (!auth.currentUser || auth.currentUser.isAnonymous) return;
-    const effectiveRole = roleOverride || currentUser?.role;
-    const effectiveLocation = locationOverride || currentUser?.assignedLocationId;
-    if (!effectiveRole) return;
-
-    try {
-      const isGlobalRole = effectiveRole === 'super_admin' || effectiveRole === 'depot_manager';
-      const q = isGlobalRole
-        ? collection(db, 'users')
-        : query(collection(db, 'users'), where('assignedLocationId', '==', effectiveLocation || ''));
-      const snap = await getDocs(q);
-      const users: UserModel[] = [];
-      snap.forEach((d) => users.push(d.data() as UserModel));
-      users.sort((a, b) => a.matricule.localeCompare(b.matricule));
-      setAllUsers(users);
-    } catch (e: any) {
-      if (e?.code === 'permission-denied' || e?.message?.includes('permission')) {
-        setPermissionError(true);
+  const fetchUsersForProfile = useCallback(
+    async (role: UserModel['role'], assignedLocationId: string) => {
+      if (!auth.currentUser || auth.currentUser.isAnonymous) return;
+      try {
+        const isGlobalRole = role === 'super_admin' || role === 'depot_manager';
+        const q = isGlobalRole
+          ? collection(db, 'users')
+          : query(collection(db, 'users'), where('assignedLocationId', '==', assignedLocationId || ''));
+        const snap = await getDocs(q);
+        const users: UserModel[] = [];
+        snap.forEach((d) => users.push(d.data() as UserModel));
+        users.sort((a, b) => a.matricule.localeCompare(b.matricule));
+        setAllUsers(users);
+      } catch (e: any) {
+        if (e?.code === 'permission-denied' || e?.message?.includes('permission')) {
+          setPermissionError(true);
+        }
       }
-    }
-  }, [currentUser?.role, currentUser?.assignedLocationId]);
+    },
+    []
+  );
+
+  const refreshUsers = useCallback(async () => {
+    if (!currentUser?.role) return;
+    await fetchUsersForProfile(currentUser.role, currentUser.assignedLocationId);
+  }, [currentUser?.role, currentUser?.assignedLocationId, fetchUsersForProfile]);
 
   // Listen to locations ONLY when authenticated
   useEffect(() => {
@@ -160,14 +277,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => unsubscribe();
   }, [isAuthenticated, firebaseUser?.uid, currentUser?.id, currentUser?.role, currentUser?.assignedLocationId]);
 
-  // Auth state observer — starts strictly unauthenticated until Firebase Auth verifies a valid active user
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      if (bootstrapInProgressRef.current) {
-        return;
-      }
-
+  const resolveAuthenticatedUser = useCallback(
+    async (user: FirebaseUser | null) => {
       if (!user) {
+        resolvingUidRef.current = null;
         setFirebaseUser(null);
         setCurrentUser(null);
         setCurrentLocation(null);
@@ -178,6 +291,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (user.isAnonymous) {
         await signOut(auth).catch(() => {});
+        resolvingUidRef.current = null;
         setFirebaseUser(null);
         setCurrentUser(null);
         setIsAuthenticated(false);
@@ -185,57 +299,59 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
 
+      if (resolvingUidRef.current === user.uid) {
+        return;
+      }
+      resolvingUidRef.current = user.uid;
       setLoading(true);
       setFirebaseUser(user);
 
       try {
-        await initializeGestockPro();
-
         let userProfile: UserModel | null = null;
         const userSnap = await getDoc(doc(db, 'users', user.uid));
         if (userSnap.exists()) {
           userProfile = userSnap.data() as UserModel;
-        } else if (user.email) {
-          const emailQuery = query(collection(db, 'users'), where('email', '==', user.email.toLowerCase()));
-          const qSnap = await getDocs(emailQuery);
-          if (!qSnap.empty) {
-            userProfile = qSnap.docs[0].data() as UserModel;
+        } else {
+          // Only attempt secondary lookup if this UID already has an admins/{uid} mirror
+          // (avoid unguarded collection list query that throws permission-denied before bootstrap)
+          const adminSnap = await getDoc(doc(db, 'admins', user.uid)).catch(() => null);
+          if (adminSnap?.exists() && user.email) {
+            try {
+              const emailQuery = query(
+                collection(db, 'users'),
+                where('email', '==', user.email.toLowerCase())
+              );
+              const qSnap = await getDocs(emailQuery);
+              if (!qSnap.empty) {
+                userProfile = qSnap.docs[0].data() as UserModel;
+              }
+            } catch {
+              // Fall through to bootstrap recovery
+            }
           }
         }
 
-        // If still no profile, check if backend bootstrap endpoint allows creating first Super Admin
+        // If still no profile, try bootstrap (succeeds ONLY if no Super Admin exists yet or admins/{uid} is authorized)
         if (!userProfile) {
-          const idToken = await user.getIdToken();
-          const res = await fetch('/api/auth/bootstrap-admin', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              firstName: user.displayName?.split(' ')[0] || 'Super',
-              lastName: user.displayName?.split(' ').slice(1).join(' ') || 'ADMINISTRATEUR',
-            }),
-          });
-
-          if (res.ok) {
-            const payload = await res.json();
-            userProfile = payload.user as UserModel;
+          const bootRes = await bootstrapAdminViaServerOrFirestore(user);
+          if (bootRes.user) {
+            userProfile = bootRes.user;
           } else {
-            await signOut(auth);
+            await signOut(auth).catch(() => {});
             setFirebaseUser(null);
             setCurrentUser(null);
             setIsAuthenticated(false);
             setAuthError(
-              "Accès refusé : aucun compte collaborateur actif n'est associé à cet identifiant. Seul le Super Administrateur peut créer les comptes."
+              bootRes.error ||
+                "Accès refusé : aucun compte collaborateur actif n'est associé à cet identifiant. Seul le Super Administrateur peut créer les comptes."
             );
             setLoading(false);
             return;
           }
         }
 
-        if (!userProfile.isActive) {
-          await signOut(auth);
+        if (userProfile.isActive !== true) {
+          await signOut(auth).catch(() => {});
           setFirebaseUser(null);
           setCurrentUser(null);
           setIsAuthenticated(false);
@@ -246,16 +362,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return;
         }
 
+        await initializeGestockPro();
+
         setCurrentUser(userProfile);
         setIsAuthenticated(true);
         setPermissionError(false);
         setAuthError('');
-        await refreshUsers(userProfile.role, userProfile.assignedLocationId);
+        await fetchUsersForProfile(userProfile.role, userProfile.assignedLocationId);
       } catch (err: any) {
         if (err?.code === 'permission-denied' || err?.message?.includes('permission')) {
           setPermissionError(true);
           setAuthError(
-            "Permissions Firestore insuffisantes (permission-denied). L'accès est bloqué par sécurité jusqu'au déploiement des règles Firestore."
+            "Permissions Firestore insuffisantes (permission-denied). Vérifiez le déploiement des règles Firestore et la présence de votre profil dans la collection users."
           );
         } else {
           setAuthError(err?.message || 'Erreur lors de la vérification du profil.');
@@ -265,12 +383,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setCurrentUser(null);
         setIsAuthenticated(false);
       } finally {
+        resolvingUidRef.current = null;
         setLoading(false);
       }
+    },
+    [fetchUsersForProfile]
+  );
+
+  // Auth state observer — subscribes once on mount (no re-subscription loop when currentUser updates)
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (bootstrapInProgressRef.current) {
+        return;
+      }
+      await resolveAuthenticatedUser(user);
     });
 
     return () => unsubscribe();
-  }, [refreshUsers]);
+  }, [resolveAuthenticatedUser]);
 
   // Sync currentLocation when currentUser or allLocations updates
   useEffect(() => {
@@ -284,7 +414,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthError('');
     setLoading(true);
     try {
-      await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+      const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+      // If user was already signed into Firebase Auth with the same UID, ensure resolution runs
+      await resolveAuthenticatedUser(cred.user);
     } catch (err: any) {
       setLoading(false);
       throw err;
@@ -311,36 +443,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const cred = await createUserWithEmailAndPassword(auth, normalizedEmail, input.password);
       try {
-        const idToken = await cred.user.getIdToken();
-        const res = await fetch('/api/auth/bootstrap-admin', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            firstName: cleanFirst,
-            lastName: cleanLast,
-            phone: cleanPhone,
-          }),
+        const bootRes = await bootstrapAdminViaServerOrFirestore(cred.user, {
+          firstName: cleanFirst,
+          lastName: cleanLast,
+          phone: cleanPhone,
         });
-        const payload = await res.json().catch(() => ({}));
-        if (!res.ok || !payload.user) {
+        if (!bootRes.user) {
           await cred.user.delete().catch(() => {});
           await signOut(auth).catch(() => {});
           throw new Error(
-            payload.error || "Impossible d'initialiser le premier Super Administrateur."
+            bootRes.error || "Impossible d'initialiser le premier Super Administrateur."
           );
         }
 
         await initializeGestockPro();
-        const createdAdmin = payload.user as UserModel;
+        const createdAdmin = bootRes.user;
         setFirebaseUser(cred.user);
         setCurrentUser(createdAdmin);
         setIsAuthenticated(true);
         setPermissionError(false);
         setAuthError('');
-        await refreshUsers(createdAdmin.role, createdAdmin.assignedLocationId);
+        await fetchUsersForProfile(createdAdmin.role, createdAdmin.assignedLocationId);
       } catch (innerErr) {
         await cred.user.delete().catch(() => {});
         await signOut(auth).catch(() => {});
@@ -360,7 +483,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setLoading(true);
     try {
       const provider = new GoogleAuthProvider();
-      await signInWithPopup(auth, provider);
+      const cred = await signInWithPopup(auth, provider);
+      await resolveAuthenticatedUser(cred.user);
     } catch (error: any) {
       setLoading(false);
       setAuthError('Erreur lors de la connexion Google : ' + error.message);

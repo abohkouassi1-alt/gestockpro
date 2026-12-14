@@ -53,7 +53,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
   useEffect(() => {
     let active = true;
     fetch('/api/auth/bootstrap-status')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => {
+        const contentType = res.headers.get('content-type') || '';
+        return res.ok && contentType.includes('application/json') ? res.json() : null;
+      })
       .then((data) => {
         if (!active || !data) return;
         if (typeof data.needsBootstrap === 'boolean') {
