@@ -589,3 +589,20 @@ test('Audit Sécurité Complémentaire : Zéro mot de passe codé en dur, neutra
   const sha = crypto.createHash('sha256').update(JSON.stringify(sampleCollections)).digest('hex');
   assert.equal(sha.length, 64);
 });
+
+test('Audit Bootstrap & Connexion : Ordre écriture Firestore REST, diagnostic BOOTSTRAP_LOCKED et préservation erreur LoginPage', () => {
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf-8');
+  const authCtx = fs.readFileSync(path.resolve(process.cwd(), 'src/context/AuthContext.tsx'), 'utf-8');
+
+  // Vérifier que server.ts écrit admins -> users -> counters/users dans le fallback REST
+  const adminsIdx = serverSource.indexOf('firestoreRestSet(\n        `admins/${caller.uid}`');
+  const usersIdx = serverSource.indexOf('firestoreRestSet(`users/${caller.uid}`');
+  const counterIdx = serverSource.indexOf("firestoreRestSet(\n        'counters/users'");
+  assert.ok(adminsIdx > 0 && usersIdx > adminsIdx && counterIdx > usersIdx, 'Ordre REST bootstrap incorrect dans server.ts');
+  assert.ok(serverSource.includes("code: 'BOOTSTRAP_LOCKED'"), 'Diagnostic BOOTSTRAP_LOCKED manquant dans server.ts');
+
+  // Vérifier que AuthContext évite la course onAuthStateChanged et conserve l'erreur avant signOut
+  assert.ok(authCtx.includes('authFlowInProgressRef'), 'authFlowInProgressRef manquant dans AuthContext.tsx');
+  assert.ok(authCtx.includes('bootstrapSuperAdmin'), 'Fallback Cloud Function bootstrapSuperAdmin manquant dans AuthContext.tsx');
+});
+

@@ -1032,7 +1032,19 @@ async function startServer() {
       );
       res.json({ user: adminProfile });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Erreur lors de l’initialisation Super Admin.' });
+      const msg = String(err?.message || '');
+      if (msg.includes('(403)') || msg.includes('PERMISSION_DENIED')) {
+        res.status(403).json({
+          code: 'BOOTSTRAP_LOCKED',
+          uid: req.caller?.uid || '',
+          email: req.caller?.email || '',
+          error:
+            `Compte Firebase Auth validé (${req.caller?.email || 'utilisateur'}), mais le profil Firestore users/${req.caller?.uid || ''} est introuvable et le verrou counters/users bloque l'auto-initialisation. ` +
+            `Si aucun Super Administrateur n'existe encore, supprimez le document counters/users dans Firebase Console -> Firestore (ou configurez FIREBASE_SERVICE_ACCOUNT_JSON), puis reconnectez-vous.`,
+        });
+        return;
+      }
+      res.status(500).json({ error: msg || 'Erreur lors de l’initialisation Super Admin.' });
     }
   });
 

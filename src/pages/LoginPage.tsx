@@ -187,7 +187,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
             <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-800 rounded-xl text-xs space-y-2">
               <div className="flex items-start gap-2">
                 <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                <span>{displayedError}</span>
+                <span className="leading-relaxed">{displayedError}</span>
               </div>
               {providerBlocked && (
                 <a
@@ -197,6 +197,17 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                   className="inline-flex items-center gap-1.5 font-bold text-blue-700 hover:underline ml-6"
                 >
                   <span>Activer Email/Mot de passe dans Firebase Console</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
+              {(displayedError.includes('counters/users') || displayedError.includes('users/')) && (
+                <a
+                  href="https://console.firebase.google.com/project/gestockpro-cc72c/firestore/data"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 font-bold text-blue-700 hover:underline ml-6"
+                >
+                  <span>Ouvrir Firestore dans Firebase Console</span>
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
               )}
