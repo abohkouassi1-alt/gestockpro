@@ -43,6 +43,31 @@ import {
 } from '../utils/transferEngine';
 import { canActorRecordExpense } from '../utils/financeEngine';
 import { buildAuditLogPayload, detectStockAlertNotification } from '../utils/auditEngine';
+import {
+  createUserAccountFallback,
+  updateUserAccountFallback,
+  resetUserPasswordFallback,
+  auditSelfPasswordChangeFallback,
+  createProductFallback,
+  updateProductFallback,
+  importProductsBatchFallback,
+  saveStockAlertConfigFallback,
+  createTransferFallback,
+  validateTransferFallback,
+  rejectTransferFallback,
+  reconcileTransferFallback,
+  createSaleFallback,
+  updateSaleFallback,
+  deleteSaleFallback,
+  createDailyReportFallback,
+  updateDailyReportFallback,
+  softDeleteDailyReportFallback,
+  createExpenseFallback,
+  saveBoutiqueTargetsFallback,
+  validateInventorySessionFallback,
+  exportSystemBackupFallback,
+  restoreSystemBackupFallback,
+} from './clientFallbackService';
 
 // Formatters
 export const formatFCFA = (amount: number): string => {
@@ -137,6 +162,16 @@ export async function createAuditLog(
 // -------------------------------------------------------------
 // DEFAULT INITIALIZATION & NETWORK RESILIENCE WRAPPER
 // -------------------------------------------------------------
+class ApiRouteUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ApiRouteUnavailableError';
+  }
+}
+
+// Cache once per session if /api/* routes are absent on this host (e.g. Firebase Hosting static deploy)
+let apiBackendUnavailable = false;
+
 async function apiFetchJson<T = any>(
   url: string,
   init: RequestInit,
@@ -145,6 +180,10 @@ async function apiFetchJson<T = any>(
 ): Promise<T> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw new Error('Connexion réseau indisponible. Vérifiez votre accès Internet avant de réessayer.');
+  }
+
+  if (apiBackendUnavailable) {
+    throw new ApiRouteUnavailableError('Backend API indisponible sur cet hébergement.');
   }
 
   const controller = new AbortController();
@@ -160,14 +199,26 @@ async function apiFetchJson<T = any>(
     if (err?.name === 'AbortError') {
       throw new Error('Délai d’attente dépassé (réseau lent ou serveur occupé). Aucune opération partielle n’a été validée.');
     }
-    throw new Error('Erreur réseau : impossible de joindre le serveur GESTOCK PRO. Vérifiez votre connexion.');
+    throw new ApiRouteUnavailableError('Serveur API /api inaccessible.');
   } finally {
     clearTimeout(timer);
   }
 
+  if (res.status === 404 || res.status === 405 || res.status === 501) {
+    apiBackendUnavailable = true;
+    throw new ApiRouteUnavailableError(`Route API absente (HTTP ${res.status})`);
+  }
+
+  const contentType = res.headers.get('content-type') || '';
   const rawText = await res.text();
   let payload: any = null;
-  if (rawText) {
+  if (rawText && contentType.includes('application/json')) {
+    try {
+      payload = JSON.parse(rawText);
+    } catch {
+      payload = null;
+    }
+  } else if (rawText) {
     try {
       payload = JSON.parse(rawText);
     } catch {
@@ -176,13 +227,34 @@ async function apiFetchJson<T = any>(
   }
 
   if (!res.ok) {
-    throw new Error(payload?.error || `${defaultError} (HTTP ${res.status})`);
+    if (payload?.error) {
+      throw new Error(payload.error);
+    }
+    throw new Error(`${defaultError} (HTTP ${res.status})`);
   }
 
   if (payload === null) {
-    throw new Error('Réponse serveur inattendue (format non JSON).');
+    apiBackendUnavailable = true;
+    throw new ApiRouteUnavailableError('Réponse serveur non JSON (hébergement statique).');
   }
   return payload as T;
+}
+
+async function apiFetchJsonWithFallback<T = any>(
+  url: string,
+  init: RequestInit,
+  fallbackFn: () => Promise<T>,
+  defaultError: string,
+  timeoutMs = 25000
+): Promise<T> {
+  try {
+    return await apiFetchJson<T>(url, init, defaultError, timeoutMs);
+  } catch (err: any) {
+    if (err instanceof ApiRouteUnavailableError) {
+      return await fallbackFn();
+    }
+    throw err;
+  }
 }
 
 export async function initializeGestockPro(_currentUserEmail?: string) {
@@ -278,7 +350,7 @@ export async function createProduct(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ product: ProductModel }>(
+  const payload = await apiFetchJsonWithFallback<{ product: ProductModel }>(
     '/api/products/create',
     {
       method: 'POST',
@@ -291,6 +363,7 @@ export async function createProduct(
         initialDepotStock: Math.max(0, Math.floor(Number(initialDepotStock) || 0)),
       }),
     },
+    async () => ({ product: await createProductFallback(data, initialDepotStock, operator) }),
     'Erreur serveur lors de la création de l’article.'
   );
   return payload.product;
@@ -306,7 +379,7 @@ export async function updateProduct(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ product: ProductModel }>(
+  const payload = await apiFetchJsonWithFallback<{ product: ProductModel }>(
     '/api/products/update',
     {
       method: 'POST',
@@ -316,6 +389,7 @@ export async function updateProduct(
       },
       body: JSON.stringify({ id: productId, ...data }),
     },
+    async () => ({ product: await updateProductFallback(productId, data, operator) }),
     'Erreur serveur lors de la mise à jour de l’article.'
   );
   return payload.product;
@@ -341,7 +415,7 @@ export async function importProductsBatch(
   }
 
   const idToken = await getCallerIdToken();
-  return apiFetchJson<{ importedCount: number; products: ProductModel[] }>(
+  return apiFetchJsonWithFallback<{ importedCount: number; products: ProductModel[] }>(
     '/api/products/import',
     {
       method: 'POST',
@@ -351,6 +425,7 @@ export async function importProductsBatch(
       },
       body: JSON.stringify({ rows }),
     },
+    () => importProductsBatchFallback(rows, operator),
     'Erreur serveur lors de l’importation Excel.',
     60000
   );
@@ -365,7 +440,7 @@ export async function saveStockAlertConfig(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ config: StockAlertConfigModel }>(
+  const payload = await apiFetchJsonWithFallback<{ config: StockAlertConfigModel }>(
     '/api/settings/stock-alerts',
     {
       method: 'POST',
@@ -375,6 +450,7 @@ export async function saveStockAlertConfig(
       },
       body: JSON.stringify(config),
     },
+    async () => ({ config: await saveStockAlertConfigFallback(config, operator) }),
     'Erreur serveur lors de la sauvegarde de la configuration.'
   );
   return payload.config;
@@ -547,7 +623,7 @@ export async function createTransfer(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ transfer: TransferModel }>(
+  const payload = await apiFetchJsonWithFallback<{ transfer: TransferModel }>(
     '/api/transfers/create',
     {
       method: 'POST',
@@ -561,6 +637,7 @@ export async function createTransfer(
         notes: data.notes || '',
       }),
     },
+    async () => ({ transfer: await createTransferFallback(data, manager) }),
     'Erreur serveur lors de la création du transfert.'
   );
   return payload.transfer;
@@ -579,7 +656,7 @@ export async function validateTransfer(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ transfer: TransferModel }>(
+  const payload = await apiFetchJsonWithFallback<{ transfer: TransferModel }>(
     '/api/transfers/validate',
     {
       method: 'POST',
@@ -593,6 +670,7 @@ export async function validateTransfer(
         receptionComment: options?.receptionComment || '',
       }),
     },
+    async () => ({ transfer: await validateTransferFallback(transferId, leadSeller, options) }),
     'Erreur serveur lors de la validation du transfert.'
   );
   return payload.transfer;
@@ -612,7 +690,7 @@ export async function rejectTransfer(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ transfer: TransferModel }>(
+  const payload = await apiFetchJsonWithFallback<{ transfer: TransferModel }>(
     '/api/transfers/reject',
     {
       method: 'POST',
@@ -626,6 +704,7 @@ export async function rejectTransfer(
         observedItems,
       }),
     },
+    async () => ({ transfer: await rejectTransferFallback(transferId, rejectionReason, leadSeller, observedItems) }),
     'Erreur serveur lors du rejet du transfert.'
   );
   return payload.transfer;
@@ -645,7 +724,7 @@ export async function reconcileTransfer(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ transfer: TransferModel }>(
+  const payload = await apiFetchJsonWithFallback<{ transfer: TransferModel }>(
     '/api/transfers/reconcile',
     {
       method: 'POST',
@@ -659,6 +738,7 @@ export async function reconcileTransfer(
         reconciliationNotes: reconciliationNotes.trim(),
       }),
     },
+    async () => ({ transfer: await reconcileTransferFallback(transferId, lines, reconciliationNotes, manager) }),
     'Erreur serveur lors du rapprochement physique.'
   );
   return payload.transfer;
@@ -692,7 +772,7 @@ export async function markAllNotificationsAsRead(notifications: AppNotificationM
 export async function auditSelfPasswordChange(): Promise<void> {
   try {
     const idToken = await getCallerIdToken();
-    await apiFetchJson(
+    await apiFetchJsonWithFallback(
       '/api/auth/audit-password-change',
       {
         method: 'POST',
@@ -702,6 +782,7 @@ export async function auditSelfPasswordChange(): Promise<void> {
         },
         body: JSON.stringify({}),
       },
+      () => auditSelfPasswordChangeFallback(),
       'Erreur audit changement mot de passe.'
     );
   } catch (err) {
@@ -767,7 +848,7 @@ export async function createSale(
       ? crypto.randomUUID()
       : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
 
-  const payload = await apiFetchJson<{ sale: SaleModel }>(
+  const payload = await apiFetchJsonWithFallback<{ sale: SaleModel }>(
     '/api/sales/create',
     {
       method: 'POST',
@@ -780,6 +861,7 @@ export async function createSale(
         idempotencyKey,
       }),
     },
+    async () => ({ sale: await createSaleFallback({ ...data, idempotencyKey }, seller) }),
     'Erreur serveur lors de la validation de la vente.'
   );
   return payload.sale;
@@ -788,10 +870,10 @@ export async function createSale(
 export async function updateSale(
   saleId: string,
   updatedData: Partial<SaleModel>,
-  _operator: UserModel
+  operator: UserModel
 ): Promise<void> {
   const idToken = await getCallerIdToken();
-  await apiFetchJson(
+  await apiFetchJsonWithFallback(
     '/api/sales/update',
     {
       method: 'POST',
@@ -807,6 +889,7 @@ export async function updateSale(
         notes: updatedData.notes,
       }),
     },
+    () => updateSaleFallback(saleId, updatedData, operator),
     'Erreur serveur lors de la modification de la vente.'
   );
 }
@@ -825,7 +908,7 @@ export async function deleteSale(
   }
 
   const idToken = await getCallerIdToken();
-  await apiFetchJson(
+  await apiFetchJsonWithFallback(
     '/api/sales/cancel',
     {
       method: 'POST',
@@ -835,6 +918,7 @@ export async function deleteSale(
       },
       body: JSON.stringify({ saleId, reason: reason.trim() }),
     },
+    () => deleteSaleFallback(saleId, reason.trim(), operator),
     'Erreur serveur lors de l’annulation de la vente.'
   );
 }
@@ -858,7 +942,7 @@ export async function createDailyReport(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ report: SalesReportModel }>(
+  const payload = await apiFetchJsonWithFallback<{ report: SalesReportModel }>(
     '/api/reports/create',
     {
       method: 'POST',
@@ -868,6 +952,7 @@ export async function createDailyReport(
       },
       body: JSON.stringify(data),
     },
+    async () => ({ report: await createDailyReportFallback(data, operator) }),
     'Erreur serveur lors de la création du rapport journalier.'
   );
   return payload.report;
@@ -879,10 +964,11 @@ export async function updateDailyReport(
     openingCash?: number;
     closingCashCounted?: number;
     notes?: string;
-  }
+  },
+  operator?: UserModel
 ): Promise<SalesReportModel> {
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ report: SalesReportModel }>(
+  const payload = await apiFetchJsonWithFallback<{ report: SalesReportModel }>(
     '/api/reports/update',
     {
       method: 'POST',
@@ -892,6 +978,7 @@ export async function updateDailyReport(
       },
       body: JSON.stringify({ reportId, ...data }),
     },
+    async () => ({ report: await updateDailyReportFallback(reportId, data, operator) }),
     'Erreur serveur lors de la modification du rapport.'
   );
   return payload.report;
@@ -910,7 +997,7 @@ export async function softDeleteDailyReport(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ report: SalesReportModel }>(
+  const payload = await apiFetchJsonWithFallback<{ report: SalesReportModel }>(
     '/api/reports/delete',
     {
       method: 'POST',
@@ -920,6 +1007,7 @@ export async function softDeleteDailyReport(
       },
       body: JSON.stringify({ reportId, reason: reason.trim() }),
     },
+    async () => ({ report: await softDeleteDailyReportFallback(reportId, reason, operator) }),
     'Erreur serveur lors de la suppression logique du rapport.'
   );
   return payload.report;
@@ -967,7 +1055,7 @@ export async function createUserAccount(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{
+  const payload = await apiFetchJsonWithFallback<{
     user: UserModel;
     temporaryPassword: string;
     adminSdkSynced?: boolean;
@@ -980,6 +1068,14 @@ export async function createUserAccount(
         Authorization: `Bearer ${idToken}`
       },
       body: JSON.stringify(data)
+    },
+    async () => {
+      const fb = await createUserAccountFallback(data, admin);
+      return {
+        user: fb.user,
+        temporaryPassword: fb.generatedPassword,
+        adminSdkSynced: fb.adminSdkSynced,
+      };
     },
     'Erreur serveur lors de la création du collaborateur.'
   );
@@ -1009,7 +1105,7 @@ export async function updateUserAccount(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ adminSdkSynced?: boolean }>(
+  const payload = await apiFetchJsonWithFallback<{ adminSdkSynced?: boolean }>(
     '/api/staff/update',
     {
       method: 'POST',
@@ -1019,6 +1115,7 @@ export async function updateUserAccount(
       },
       body: JSON.stringify({ uid, ...data })
     },
+    () => updateUserAccountFallback(uid, data, admin),
     'Erreur serveur lors de la mise à jour du compte.'
   );
 
@@ -1035,7 +1132,7 @@ export async function resetUserPasswordByAdmin(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{
+  const payload = await apiFetchJsonWithFallback<{
     temporaryPassword: string;
     adminSdkSynced?: boolean;
     note?: string;
@@ -1049,6 +1146,7 @@ export async function resetUserPasswordByAdmin(
       },
       body: JSON.stringify({ uid: userId, customPassword })
     },
+    () => resetUserPasswordFallback(userId, admin, customPassword),
     'Erreur serveur lors de la réinitialisation du mot de passe.'
   );
 
@@ -1094,7 +1192,7 @@ export async function createExpense(
       ? crypto.randomUUID()
       : `exp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
 
-  const payload = await apiFetchJson<{ expense: ExpenseModel }>(
+  const payload = await apiFetchJsonWithFallback<{ expense: ExpenseModel }>(
     '/api/expenses/create',
     {
       method: 'POST',
@@ -1112,6 +1210,7 @@ export async function createExpense(
         idempotencyKey,
       }),
     },
+    async () => ({ expense: await createExpenseFallback({ ...data, idempotencyKey }, operator) }),
     "Erreur serveur lors de l'enregistrement de la dépense."
   );
   return payload.expense;
@@ -1130,7 +1229,7 @@ export async function saveBoutiqueTargets(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ updatedTargets: BoutiqueTargetModel[] }>(
+  const payload = await apiFetchJsonWithFallback<{ updatedTargets: BoutiqueTargetModel[] }>(
     '/api/inventories/targets',
     {
       method: 'POST',
@@ -1140,6 +1239,7 @@ export async function saveBoutiqueTargets(
       },
       body: JSON.stringify({ locationId, targets }),
     },
+    async () => ({ updatedTargets: await saveBoutiqueTargetsFallback(locationId, targets, manager) }),
     'Erreur serveur lors de l’enregistrement des quantités cibles.'
   );
   return payload.updatedTargets;
@@ -1165,7 +1265,7 @@ export async function validateInventorySession(
   }
 
   const idToken = await getCallerIdToken();
-  const payload = await apiFetchJson<{ session: InventorySessionModel }>(
+  const payload = await apiFetchJsonWithFallback<{ session: InventorySessionModel }>(
     '/api/inventories/validate',
     {
       method: 'POST',
@@ -1179,6 +1279,7 @@ export async function validateInventorySession(
         notes,
       }),
     },
+    async () => ({ session: await validateInventorySessionFallback(locationId, lines, notes, operator) }),
     'Erreur serveur lors de la validation de l’inventaire.'
   );
   return payload.session;
@@ -1202,12 +1303,13 @@ export async function exportSystemBackup(admin: UserModel): Promise<SystemBackup
     throw new Error('Accès refusé : seul le Super Administrateur peut exporter une sauvegarde complète.');
   }
   const idToken = await getCallerIdToken();
-  return apiFetchJson<SystemBackupPayload>(
+  return apiFetchJsonWithFallback<SystemBackupPayload>(
     '/api/admin/backup',
     {
       method: 'GET',
       headers: { Authorization: `Bearer ${idToken}` },
     },
+    () => exportSystemBackupFallback(admin),
     'Erreur serveur lors de la génération de la sauvegarde.',
     60000
   );
@@ -1221,7 +1323,7 @@ export async function restoreSystemBackup(
     throw new Error('Accès refusé : seul le Super Administrateur peut restaurer une sauvegarde.');
   }
   const idToken = await getCallerIdToken();
-  return apiFetchJson<{ restoredCount: number; counts: Record<string, number> }>(
+  return apiFetchJsonWithFallback<{ restoredCount: number; counts: Record<string, number> }>(
     '/api/admin/restore',
     {
       method: 'POST',
@@ -1231,6 +1333,7 @@ export async function restoreSystemBackup(
       },
       body: JSON.stringify(backup),
     },
+    () => restoreSystemBackupFallback(backup, admin),
     'Erreur serveur lors de la restauration de la sauvegarde.',
     60000
   );

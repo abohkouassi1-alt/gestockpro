@@ -263,11 +263,15 @@ export const RapportsJournaliersPage: React.FC<RapportsJournaliersPageProps> = (
 
     try {
       setIsSubmitting(true);
-      const updated = await updateDailyReport(reportToEdit.id, {
-        openingCash: Number(openingCash) || 0,
-        closingCashCounted: Number(closingCashCounted) || 0,
-        notes: reportNotes.trim(),
-      });
+      const updated = await updateDailyReport(
+        reportToEdit.id,
+        {
+          openingCash: Number(openingCash) || 0,
+          closingCashCounted: Number(closingCashCounted) || 0,
+          notes: reportNotes.trim(),
+        },
+        currentUser || undefined
+      );
       setReportToEdit(null);
       setFeedback({
         type: 'success',

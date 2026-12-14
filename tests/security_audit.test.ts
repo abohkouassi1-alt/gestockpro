@@ -606,3 +606,15 @@ test('Audit Bootstrap & Connexion : Ordre écriture Firestore REST, diagnostic B
   assert.ok(authCtx.includes('bootstrapSuperAdmin'), 'Fallback Cloud Function bootstrapSuperAdmin manquant dans AuthContext.tsx');
 });
 
+test('Audit Hébergement Statique (HTTP 404 /api/*) : repli transparent Cloud Functions / Firestore sans perte de session Admin', () => {
+  const fbService = fs.readFileSync(path.resolve(process.cwd(), 'src/services/firebaseService.ts'), 'utf-8');
+  const fallbackService = fs.readFileSync(path.resolve(process.cwd(), 'src/services/clientFallbackService.ts'), 'utf-8');
+
+  assert.ok(fbService.includes('apiFetchJsonWithFallback'), 'apiFetchJsonWithFallback manquant dans firebaseService.ts');
+  assert.ok(fbService.includes('res.status === 404'), 'Détection HTTP 404 manquante dans firebaseService.ts');
+  assert.ok(fallbackService.includes('createUserAccountFallback'), 'createUserAccountFallback manquant');
+  assert.ok(fallbackService.includes('deleteApp(secondaryApp)'), 'Nettoyage de l’application Firebase secondaire manquant');
+  assert.equal(fallbackService.includes('Gestock@2026!'), false);
+});
+
+
